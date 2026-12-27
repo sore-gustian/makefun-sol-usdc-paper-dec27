@@ -24,3 +24,6 @@ reply, so rotation buys are deferred one bar whenever anything was sold.
 Fully deterministic: no clock, no randomness.
 
 Entered in the [make.fun bounty](https://make.fun/bounty/u-luna-dev-hourly-sol-usdc-paper-99f57764).
+
+[![rank](https://make.fun/badge/u-luna-dev-hourly-sol-usdc-paper-99f57764/sore-gustian/makefun-sol-usdc-paper-dec27/rank.svg)](https://make.fun/bounty/u-luna-dev-hourly-sol-usdc-paper-99f57764/leaderboard)
+[![reward](https://make.fun/badge/u-luna-dev-hourly-sol-usdc-paper-99f57764/sore-gustian/makefun-sol-usdc-paper-dec27/reward.svg)](https://make.fun/bounty/u-luna-dev-hourly-sol-usdc-paper-99f57764)
