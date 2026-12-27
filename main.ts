@@ -1,0 +1,143 @@
+// 21% probe, 18h momentum top-5 above +0.5%, -5% stop / +15% take-profit, rotate every 9h.
+//
+// The patient member of my probe-and-rotate family, retuned for this Dec 27
+// hourly SOL/USDC challenge. Where my Solana sprint entry concentrates
+// fast, this one spreads and waits: the first tradable bar buys only a 21%
+// equal probe across the seven-symbol universe, 3% per name, enough to be
+// present for an opening move without letting the first hours decide the
+// result, and 79% stays in cash for rotations the data has actually earned.
+//
+// Every 9 bars the universe is ranked by trailing 18-hour return, a longer
+// lookback that filters out single-hour spikes, and the bot holds the top 5
+// symbols whose 18h return clears +0.5%, topping each toward a fifth of
+// equity. Five names at 20% stays under the 25% per-symbol weight cap with
+// room to spare, so no single memecoin can dominate the account. Names that
+// drop out of the top 5 or fall to +0.5% or below are sold; if nothing
+// clears the bar, the account waits in cash. Between rotations only the
+// guardrails act, and they are wider than my sprint entry's: -5% from cost
+// gives an 18h trend room to breathe, +15% banks a real run instead of
+// clipping it early. Sell proceeds never fund a buy in the same reply, so
+// rotation buys are deferred one bar whenever anything was sold.
+
+import { runBars, type BuyInput, type OrderInput, type SellInput } from './vendor/makefun-bars.ts';
+
+const PROBE_BPS = 2100; // 21% of capital spread over the whole universe
+const LOOKBACK = 18; // hours of trailing return used to rank symbols
+const REBALANCE_EVERY = 9; // bars between rotations
+const TOP_N = 5; // symbols held after a rotation
+const MIN_MOMENTUM = 0.005; // a name must be up more than +0.5% over 18h
+const STOP_BPS = -500; // -5% from cost
+const TAKE_PROFIT_BPS = 1500; // +15% from cost
+const MAX_SLIPPAGE_BPS = 1000; // wide: a missed rotation costs more than impact here
+
+const history = new Map<string, number[]>();
+let probed = false;
+let barsSinceRebalance = 0;
+let pendingTarget: string[] | null = null;
+
+function trailingReturn(symbol: string): number | null {
+  const closes = history.get(symbol);
+  if (!closes || closes.length <= LOOKBACK) return null;
+  const then = closes[closes.length - 1 - LOOKBACK];
+  const now = closes[closes.length - 1];
+  if (then <= 0) return null;
+  return now / then - 1;
+}
+
+await runBars({
+  onBatch(state, batch) {
+    for (const bar of batch.bars) {
+      const closes = history.get(bar.symbol) ?? [];
+      closes.push(Number(bar.c));
+      history.set(bar.symbol, closes);
+    }
+    if (state.warmingUp) return [];
+
+    const orders: OrderInput[] = [];
+    const sold = new Set<string>();
+
+    // Guardrails first: stop-loss and take-profit against cost basis.
+    for (const [symbol, position] of state.positions) {
+      if (position.qty === 0n || position.cost === 0n) continue;
+      const value = state.value(symbol, position.qty);
+      const pnlBps = Number(((value - position.cost) * 10000n) / position.cost);
+      if (pnlBps <= STOP_BPS || pnlBps >= TAKE_PROFIT_BPS) {
+        const sell: SellInput = { side: 'sell', symbol, qty: position.qty, max_slippage_bps: MAX_SLIPPAGE_BPS };
+        orders.push(sell);
+        sold.add(symbol);
+      }
+    }
+
+    const buyTowardTarget = (target: string[]) => {
+      if (target.length === 0) return;
+      let cashLeft = state.cash;
+      const slice = state.equity / BigInt(target.length);
+      for (const symbol of target) {
+        if (sold.has(symbol)) continue;
+        const held = state.positions.get(symbol);
+        const heldValue = held ? state.value(symbol, held.qty) : 0n;
+        let want = slice > heldValue ? slice - heldValue : 0n;
+        // Skip dust top-ups under a tenth of the slice: the fee and impact
+        // on a tiny rebalance buy cost more than the exposure is worth.
+        if (heldValue > 0n && want * 10n < slice) continue;
+        const room = state.weightRoom(symbol);
+        if (want > room) want = room;
+        if (want > cashLeft) want = cashLeft;
+        if (want < BigInt(state.hello.fees.min_notional_quote_units)) continue;
+        const buy: BuyInput = { side: 'buy', symbol, notional_quote_units: want, max_slippage_bps: MAX_SLIPPAGE_BPS };
+        orders.push(buy);
+        cashLeft -= want;
+      }
+    };
+
+    if (!probed) {
+      probed = true;
+      barsSinceRebalance = 0;
+      const priced = state.hello.symbols.map((s) => s.symbol).filter((s) => state.close(s) !== null);
+      if (priced.length > 0) {
+        const each = (state.cash * BigInt(PROBE_BPS)) / 10000n / BigInt(priced.length);
+        for (const symbol of priced) {
+          if (each >= BigInt(state.hello.fees.min_notional_quote_units)) {
+            orders.push({ side: 'buy', symbol, notional_quote_units: each, max_slippage_bps: MAX_SLIPPAGE_BPS });
+          }
+        }
+      }
+      return orders;
+    }
+
+    barsSinceRebalance += 1;
+
+    // Buys deferred from last bar, when sells had to settle first.
+    if (pendingTarget !== null) {
+      const target = pendingTarget;
+      pendingTarget = null;
+      buyTowardTarget(target);
+      return orders;
+    }
+
+    if (barsSinceRebalance < REBALANCE_EVERY) return orders;
+    barsSinceRebalance = 0;
+
+    const ranked = state.hello.symbols
+      .map((s) => s.symbol)
+      .map((symbol) => ({ symbol, ret: trailingReturn(symbol) }))
+      .filter((x): x is { symbol: string; ret: number } => x.ret !== null)
+      .sort((a, b) => b.ret - a.ret || (a.symbol < b.symbol ? -1 : 1));
+    const target = ranked.slice(0, TOP_N).filter((x) => x.ret > MIN_MOMENTUM).map((x) => x.symbol);
+
+    for (const [symbol, position] of state.positions) {
+      if (position.qty === 0n || sold.has(symbol) || target.includes(symbol)) continue;
+      orders.push({ side: 'sell', symbol, qty: position.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+      sold.add(symbol);
+    }
+
+    // Sell proceeds never fund a buy in the same reply, so when anything was
+    // sold the buys go out next bar with the proceeds in cash.
+    if (sold.size > 0) {
+      pendingTarget = target;
+    } else {
+      buyTowardTarget(target);
+    }
+    return orders;
+  },
+});
